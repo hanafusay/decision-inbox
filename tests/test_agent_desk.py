@@ -384,9 +384,45 @@ class AgentDeskTest(unittest.TestCase):
         asks = [s for s in self.cleanup_sends() if "エンジニア1: event" in s]
         self.assertEqual(len(asks), 1)
         self.assertIn("(t-2)", asks[0])
+        self.assertIn("t3_thread_organize（action settle）", asks[0])
+        self.assertIn("`agent-desk settled <名前>...`", asks[0])
+        self.assertNotIn("action archive", asks[0])
         self.run_cli("t-1", "tell", "エンジニア1", "続きもやって")  # 自動では閉じない
-        self.run_cli("t-1", "archived", "エンジニア1")
+        self.run_cli("t-1", "settled", "エンジニア1")
         self.assertIn("閉じた worker 1 件", self.run_cli("t-1", "status").stdout)
+
+    def test_close_and_cleanup_guide_settle_and_keep_archived_alias(self):
+        self.open_desk()
+        self.run_cli("t-1", "spawn", "調査1", "資料を読む")  # t-3
+        role_out = self.run_cli("t-1", "role").stdout
+        self.assertIn("action `settle`", role_out)
+        self.assertIn("`agent-desk settled <名前>`", role_out)
+        self.assertNotIn("archive", role_out)
+
+        close_out = self.run_cli("t-1", "close", "エンジニア1", "--reason", "完了").stdout
+        self.assertIn("t3_thread_organize（action settle）", close_out)
+        self.assertIn("`agent-desk settled エンジニア1`", close_out)
+        self.assertNotIn("action archive", close_out)
+
+        self.env["AGENT_DESK_CLEANUP_RESEND_SECONDS"] = "0"
+        self.run_cli("x", "tick")
+        reminds = [s for s in self.cleanup_sends() if "閉じたがスレッドが残っている worker" in s]
+        self.assertEqual(len(reminds), 1)
+        self.assertIn("t3_thread_organize（action settle）", reminds[0])
+        self.assertIn("`agent-desk settled <名前>...`", reminds[0])
+        self.assertIn("エンジニア1: t-2", reminds[0])
+        self.assertNotIn("action archive", reminds[0])
+
+        self.run_cli("t-1", "settled", "エンジニア1")
+        self.run_cli("x", "tick")
+        reminds_after = [s for s in self.cleanup_sends() if "エンジニア1: t-2" in s]
+        self.assertEqual(len(reminds_after), 1)
+
+        # 旧名 archived も互換エイリアスとして受け付け、未 settle 通知から外れる
+        self.run_cli("t-1", "close", "調査1", "--reason", "完了")
+        self.run_cli("t-1", "archived", "調査1")
+        self.run_cli("x", "tick")
+        self.assertEqual([s for s in self.cleanup_sends() if "調査1: t-3" in s], [])
 
     def test_done_worker_cleanup_resends_after_interval_including_migrated_rows(self):
         self.open_desk()
@@ -484,10 +520,10 @@ class AgentDeskTest(unittest.TestCase):
 
     def test_one_command_can_call_agent_desk_twice(self):
         self.open_desk()
-        cmd = "agent-desk close エンジニア1 && agent-desk archived エンジニア1"
+        cmd = "agent-desk close エンジニア1 && agent-desk settled エンジニア1"
         self.hook("t-1", "pre-tool", {"tool_name": "Bash", "tool_input": {"command": cmd}})
         self.run_cli("t-1", "close", "エンジニア1", via_hook=False)
-        self.run_cli("t-1", "archived", "エンジニア1", via_hook=False)
+        self.run_cli("t-1", "settled", "エンジニア1", via_hook=False)
 
     def codex_hook(self, native_id, event, payload):
         env = {k: v for k, v in self.env.items() if k != "T3CODE_THREAD_ID"}

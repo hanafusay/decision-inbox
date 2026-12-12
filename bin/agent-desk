@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   last_human_at REAL,
   closed_at REAL,
   close_reason TEXT,
+  -- 既存 DB と互換を保つため列名は archive_asked_at / archived_at のままにし、settle 済みの記録に使う
   archive_asked_at REAL,
   archived_at REAL,
   stale_asked_event_id INTEGER NOT NULL DEFAULT 0,
@@ -538,25 +539,25 @@ def cleanup_if_due(conn, desk_id: str, now: float) -> None:
             else:
                 detail = f"report なし（T3: {status}）"
             stale.append((w, event_id, detail))
-    to_archive = conn.execute(
+    to_settle = conn.execute(
         "SELECT * FROM sessions WHERE desk_id=? AND role='worker' AND closed_at IS NOT NULL AND archived_at IS NULL "
         "AND (archive_asked_at IS NULL OR archive_asked_at<?)", (desk_id, now - CLEANUP_RESEND_SECONDS)).fetchall()
     unanswered = conn.execute(
         "SELECT * FROM events WHERE desk_id=? AND kind='request' AND answered_by IS NULL AND reminded_at IS NULL "
         "AND at<=?", (desk_id, now - CLEANUP_IDLE_SECONDS)).fetchall()
-    if not (finished or stale or to_archive or unanswered):
+    if not (finished or stale or to_settle or unanswered):
         return
     lines = ["[agent-desk] cleanup"]
-    archive_how = "t3_thread_organize（action archive）で片付けて `agent-desk archived <名前>...` を書く"
+    settle_how = "t3_thread_organize（action settle）で片付けて `agent-desk settled <名前>...` を書く"
     if finished:
-        lines.append(f"done のまま動きの無い worker。仕事が終わっていれば{archive_how}。続けるなら何もしない:")
+        lines.append(f"done のまま動きの無い worker。仕事が終わっていれば{settle_how}。続けるなら何もしない:")
         lines += [f"- {w['name']}: event {e['id']} done: {e['summary']} ({w['thread_id']})" for w, e in finished]
     if stale:
-        lines.append(f"止まったまま動きの無い worker。もう要らなければ{archive_how}。続けるなら何もしない:")
+        lines.append(f"止まったまま動きの無い worker。もう要らなければ{settle_how}。続けるなら何もしない:")
         lines += [f"- {w['name']}: {detail} ({w['thread_id']})" for w, _, detail in stale]
-    if to_archive:
-        lines.append(f"閉じたがスレッドが残っている worker。{archive_how}:")
-        lines += [f"- {w['name']}: {w['thread_id']}" for w in to_archive]
+    if to_settle:
+        lines.append(f"閉じたがスレッドが残っている worker。{settle_how}:")
+        lines += [f"- {w['name']}: {w['thread_id']}" for w in to_settle]
     if unanswered:
         lines.append("答えた記録の無い front の依頼。答え済みなら `agent-desk answered <event>...`、"
                      "まだなら対応して report に `--answers <event>` を付ける:")
@@ -568,7 +569,7 @@ def cleanup_if_due(conn, desk_id: str, now: float) -> None:
     for w, event_id, _ in stale:
         conn.execute("UPDATE sessions SET stale_asked_event_id=MAX(stale_asked_event_id, ?), stale_asked_at=? "
                      "WHERE thread_id=?", (event_id, now, w["thread_id"]))
-    for w in to_archive:
+    for w in to_settle:
         conn.execute("UPDATE sessions SET archive_asked_at=? WHERE thread_id=?", (now, w["thread_id"]))
     for e in unanswered:
         conn.execute("UPDATE events SET reminded_at=? WHERE id=?", (now, e["id"]))
@@ -791,11 +792,11 @@ def cmd_close(args) -> None:
             _, w = orchestrator_and_worker(conn, name)
             conn.execute("UPDATE sessions SET closed_at=COALESCE(closed_at,?), close_reason=? WHERE thread_id=?",
                          (time.time(), args.reason, w["thread_id"]))
-            print(f"{name} を閉じた。スレッドは t3_thread_organize（action archive）で片付け、"
-                  f"`agent-desk archived {name}` を実行する: {w['thread_id']}")
+            print(f"{name} を閉じた。スレッドは t3_thread_organize（action settle）で片付け、"
+                  f"`agent-desk settled {name}` を実行する: {w['thread_id']}")
 
 
-def cmd_archived(args) -> None:
+def cmd_settled(args) -> None:
     with connect() as conn:
         for name in args.names:
             _, w = orchestrator_and_worker(conn, name)
@@ -1333,9 +1334,10 @@ def main(argv=None) -> None:
     c.add_argument("names", nargs="+")
     c.add_argument("--reason", default="orchestrator が閉じた")
     c.set_defaults(fn=cmd_close)
-    ar = sub.add_parser("archived", help="orchestrator: worker のスレッドを archive したと記録する")
-    ar.add_argument("names", nargs="+")
-    ar.set_defaults(fn=cmd_archived)
+    se = sub.add_parser("settled", aliases=["archived"],
+                        help="orchestrator: worker のスレッドを settle したと記録する（旧名 archived も互換のため受け付ける）")
+    se.add_argument("names", nargs="+")
+    se.set_defaults(fn=cmd_settled)
     ho = sub.add_parser("handover", help="orchestrator: desk の front を別のスレッドへ引き継ぐ")
     ho.add_argument("thread", help="新しい front にする T3 のスレッド ID")
     ho.add_argument("--dry-run", action="store_true", help="確かめるだけで登録を変えない")
